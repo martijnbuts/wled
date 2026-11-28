@@ -1,0 +1,145 @@
+diff --git a/usermods/audioreactive_v1/audio_reactive.cpp b/usermods/audioreactive_v1/audio_reactive.cpp
+index a654f13..fff3973 100644
+--- a/usermods/audioreactive_v1/audio_reactive.cpp
++++ b/usermods/audioreactive_v1/audio_reactive.cpp
+@@ -1445,6 +1445,12 @@ class AudioReactive : public Usermod {
+           delay(100);
+           if (audioSource) audioSource->initialize(i2swsPin, i2ssdPin, i2sckPin, mclkPin);
+           break;
++        case 7:
++          DEBUGSR_PRINTLN(F("AR: ES7210 Microphone ADC"));
++          audioSource = new ES7210Source(SAMPLE_RATE, BLOCK_SIZE);
++          delay(100);
++          if (audioSource) audioSource->initialize(i2swsPin, i2ssdPin, i2sckPin, mclkPin);
++          break;
+ 
+       #if defined(AR_ANALOG_MIC_SUPPORTED)
+         // analog microphone input - ADC over I2S on IDF v4 (classic ESP32), ADC continuous driver on IDF v5/v6
+@@ -2162,6 +2168,7 @@ class AudioReactive : public Usermod {
+       uiScript.print(F("addOption(dd,'Generic PDM',5);"));
+     #endif
+     uiScript.print(F("addOption(dd,'ES8388',6);"));
++    uiScript.print(F("addOption(dd,'ES7210',7);"));
+       uiScript.print(F("addOption(dd,'None - network receive only',"));
+       uiScript.print(SR_DMTYPE_NETWORK_ONLY);
+       uiScript.print(F(");"));
+diff --git a/usermods/audioreactive_v1/audio_source.h b/usermods/audioreactive_v1/audio_source.h
+index 027bf61..9333da3 100644
+--- a/usermods/audioreactive_v1/audio_source.h
++++ b/usermods/audioreactive_v1/audio_source.h
+@@ -816,6 +816,115 @@ class ES8388Source : public I2SSource {
+ 
+ };
+ 
++
++/* ES7210 4-channel microphone ADC (e.g. Waveshare ESP32-S3-RS485-WLED, ESP32-S3-Korvo, many "AI voice" boards)
++   The ES7210 runs as I2S slave: the ESP provides MCLK (256*fs), BCLK and LRCK.
++   MIC1 + MIC2 are enabled in normal (non-TDM) I2S mode: MIC1 = left slot, MIC2 = right slot.
++   Register sequence follows Espressif's esp_codec_dev ES7210 driver (slave mode).
++*/
++#ifndef ES7210_ADDR
++  #define ES7210_ADDR 0x40   // 7-bit I2C address (AD0=AD1=0)
++#endif
++#ifndef ES7210_MIC_GAIN
++  #define ES7210_MIC_GAIN 0x0A   // PGA gain: 0x00=0dB ... 0x0A=30dB, 0x0B=34.5dB, 0x0C=36dB, 0x0D=37.5dB
++#endif
++class ES7210Source : public I2SSource {
++  private:
++    bool _es7210I2cWrite(uint8_t reg, uint8_t val) {
++      Wire.beginTransmission(ES7210_ADDR);
++      Wire.write(reg);
++      Wire.write(val);
++      uint8_t i2cErr = Wire.endTransmission();
++      if (i2cErr != 0) {
++        DEBUGSR_PRINTF("AR: ES7210 I2C write failed with error=%d (addr=0x%X, reg 0x%X, val 0x%X).\n", i2cErr, ES7210_ADDR, reg, val);
++        return false;
++      }
++      return true;
++    }
++
++    bool _es7210InitAdc() {
++      bool ok = true;
++      // open(): reset + basic setup
++      ok &= _es7210I2cWrite(0x00, 0xFF);   // reset
++      ok &= _es7210I2cWrite(0x00, 0x41);
++      ok &= _es7210I2cWrite(0x01, 0x3F);   // clocks off
++      ok &= _es7210I2cWrite(0x09, 0x30);   // chip state cycle
++      ok &= _es7210I2cWrite(0x0A, 0x30);   // power-on state cycle
++      ok &= _es7210I2cWrite(0x23, 0x2A);   // ADC1/2 HPF
++      ok &= _es7210I2cWrite(0x22, 0x0A);
++      ok &= _es7210I2cWrite(0x20, 0x0A);   // ADC3/4 HPF
++      ok &= _es7210I2cWrite(0x21, 0x2A);
++      ok &= _es7210I2cWrite(0x08, 0x00);   // slave mode
++      ok &= _es7210I2cWrite(0x40, 0x43);   // analog power, VDDA 3.3V
++      ok &= _es7210I2cWrite(0x41, 0x70);   // MIC1/2 bias 2.87V
++      ok &= _es7210I2cWrite(0x42, 0x70);   // MIC3/4 bias 2.87V
++      ok &= _es7210I2cWrite(0x07, 0x20);   // OSR
++      ok &= _es7210I2cWrite(0x02, 0xC1);   // DLL + doubler, adc_div=1 (MCLK = 256*fs)
++      // set_fs(): 32-bit words, standard I2S format
++      ok &= _es7210I2cWrite(0x11, 0x80);
++      // start(): power up, enable MIC1 + MIC2 only
++      ok &= _es7210I2cWrite(0x01, 0x34);   // ADC1/2 clocks on, ADC3/4 clocks off
++      ok &= _es7210I2cWrite(0x06, 0x00);   // power up
++      ok &= _es7210I2cWrite(0x40, 0x43);
++      ok &= _es7210I2cWrite(0x47, 0x08);   // MIC1..4 power
++      ok &= _es7210I2cWrite(0x48, 0x08);
++      ok &= _es7210I2cWrite(0x49, 0xFF);   // MIC3/4 off
++      ok &= _es7210I2cWrite(0x4A, 0xFF);
++      ok &= _es7210I2cWrite(0x4B, 0x00);   // MIC1/2 bias, ADC & PGA on
++      ok &= _es7210I2cWrite(0x4C, 0xFF);   // MIC3/4 bias, ADC & PGA off
++      ok &= _es7210I2cWrite(0x43, 0x10 | (ES7210_MIC_GAIN & 0x0F));  // MIC1 PGA on + gain
++      ok &= _es7210I2cWrite(0x44, 0x10 | (ES7210_MIC_GAIN & 0x0F));  // MIC2 PGA on + gain
++      ok &= _es7210I2cWrite(0x45, 0x00);
++      ok &= _es7210I2cWrite(0x46, 0x00);
++      ok &= _es7210I2cWrite(0x12, 0x00);   // normal I2S (no TDM)
++      ok &= _es7210I2cWrite(0x14, 0x00);   // unmute
++      ok &= _es7210I2cWrite(0x15, 0x00);
++      ok &= _es7210I2cWrite(0x00, 0x71);   // restart state machine
++      ok &= _es7210I2cWrite(0x00, 0x41);
++      return ok;
++    }
++
++  public:
++    ES7210Source(SRate_t sampleRate, int blockSize, float sampleScale = 1.0f) :
++      I2SSource(sampleRate, blockSize, sampleScale) {
++#if ESP_IDF_VERSION_MAJOR >= 5
++  #ifdef ES7210_USE_RIGHT
++      _slotMask = I2S_STD_SLOT_RIGHT;   // MIC2
++  #else
++      _slotMask = I2S_STD_SLOT_LEFT;    // MIC1
++  #endif
++#else
++  #ifdef ES7210_USE_RIGHT
++      _config.channel_format = I2S_CHANNEL_FMT_ONLY_RIGHT;
++  #else
++      _config.channel_format = I2S_CHANNEL_FMT_ONLY_LEFT;
++  #endif
++#endif
++    };
++
++    void initialize(int8_t i2swsPin, int8_t i2ssdPin, int8_t i2sckPin, int8_t mclkPin) {
++      DEBUGSR_PRINTLN(F("ES7210Source:: initialize();"));
++      if ((i2sckPin < 0) || (mclkPin < 0)) {
++        DEBUGSR_PRINTF("\nAR: invalid I2S pin: SCK=%d, MCLK=%d\n", i2sckPin, mclkPin);
++        return;
++      }
++      #if defined(ES7210_PA_PIN) && (ES7210_PA_PIN >= 0)
++      pinMode(ES7210_PA_PIN, OUTPUT); digitalWrite(ES7210_PA_PIN, LOW);  // keep speaker amp off
++      #endif
++      // ES7210 is an I2S slave: start the clocks first, then configure the ADC over I2C
++      I2SSource::initialize(i2swsPin, i2ssdPin, i2sckPin, mclkPin);
++      if (!_initialized) return;
++      delay(10);
++      if (!_es7210InitAdc()) {
++        DEBUGSR_PRINTLN(F("AR: ES7210 init failed - check I2C pins (SDA/SCL in Usermod settings)."));
++      }
++    }
++
++    void deinitialize() {
++      I2SSource::deinitialize();
++    }
++};
++
+ /* Analog input using ADC continuous sampling  (IDF V5 and up only)
+    uses one ADC1 pin sampled by the ADC digital controller with DMA
+    notes:
