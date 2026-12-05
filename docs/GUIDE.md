@@ -136,7 +136,7 @@ pio run -e waveshare_esp32s3_rs485_wled
 
 ```bash
 B=.pio/build/waveshare_esp32s3_rs485_wled
-esptool --chip esp32s3 merge-bin -o WLED_FACTORY.bin --flash-mode qio --flash-freq 80m --flash-size 16MB \
+esptool --chip esp32s3 merge-bin -o WLED_FACTORY.bin --flash-mode keep --flash-freq keep --flash-size keep \
   0x0 $B/bootloader.bin 0x8000 $B/partitions.bin \
   0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin \
   0x10000 $B/firmware.bin
@@ -170,6 +170,7 @@ Does `git apply` fail on a newer WLED? Then the audioreactive code has changed; 
 | Input level stays near zero | WLED reads microphone 1 (left I2S slot); the schematic is not public, so this may be the wrong input | Build with `-D ES7210_USE_RIGHT` to use microphone 2 |
 | Effects jump on background noise | Gain too high for the room | Raise **Squelch**, lower **Gain**, or set **AGC** to *Normal* |
 | `git apply` fails | Newer WLED changed the audioreactive code | `git apply --3way`, or port the `ES7210Source` class by hand |
+| Boot loop with `ets_loader.c 78` in the serial log | Factory image merged with `--flash-mode qio`; the ESP32-S3 ROM cannot load a QIO bootloader header | Use a factory image merged with `--flash-mode keep` (fixed on 5 December 2026) |
 | OTA upload refused | File too big for the old partition layout | Flash the factory image once over USB |
 
 Sound coming from another WLED device works too: set **Type** to *None - network receive only* and use *Audio Sync* in the AudioReactive settings.
